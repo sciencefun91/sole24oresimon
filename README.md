@@ -14,6 +14,21 @@ py sole24.py --date 2026-11-26
 Credenziali: `S24_USER` / `S24_PASS` oppure le chiede a terminale. Non vengono
 salvate; resta solo il cookie di sessione in `.profile/`.
 
+## "Sessione di sfoglio non consentita"
+
+Il sito permette **una sola sessione di sfoglio** per abbonato. Se ne resta
+aperta una (script interrotto, scheda del browser sul PC, telefono), le altre
+vengono rifiutate. Ora lo script:
+
+- alla fine chiude sempre il lettore e fa logout, anche su errore o Ctrl+C;
+- se trova la sessione occupata, fa logout, pulisce i cookie, aspetta
+  (`--wait`, default 90 s, crescente) e riprova (`--retries`, default 3);
+- scrive tutto in `sole24.log` (username mascherato, password mai).
+
+Per chiudere a mano la sessione dello script: `py sole24.py --logout`.
+Se è aperta su un altro dispositivo, va chiusa lì (logout o chiudere la scheda
+del lettore).
+
 ## Android
 
 Playwright non gira nativamente su Android. Opzioni: Termux + proot-distro
