@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Scarica il PDF del Sole 24 Ore dal tuo abbonamento (uso personale).
+"""Scarica il Sole 24 Ore (zip con i PDF di tutte le pagine) dal tuo abbonamento.
+
+Flusso: apre il numero, "Seleziona le pagine che desideri scaricare",
+seleziona TUTTE le pagine, "Salva pagine selezionate", salva
+downloads/S24_SOLE_AAAAMMGG.zip, chiude il popup "Ok" e fa logout.
+Se lo zip esiste gia' non lo riscarica (--force per forzare).
 
 Uso:
     python sole24.py                 # ultima edizione "SOLE"
@@ -8,7 +13,8 @@ Uso:
     python sole24.py --probe         # salva il log di rete per debug
     python sole24.py --logout        # chiude solo la sessione e esce
 
-Credenziali: variabili d'ambiente S24_USER / S24_PASS, altrimenti le chiede
+Credenziali: Gestione credenziali di Windows (salvate una volta con
+--save-credentials), poi variabili S24_USER / S24_PASS, altrimenti le chiede
 a terminale. Non vengono salvate ne' scritte nei log.
 
 Il sito consente UNA sola "sessione di sfoglio" per abbonato. Se una sessione
@@ -52,6 +58,58 @@ log = logging.getLogger("sole24")
 
 class SessionBlocked(Exception):
     """Il sito rifiuta una nuova sessione di sfoglio: ce n'e' gia' una aperta."""
+
+
+KEYRING_SERVICE = "sole24oresimon"
+
+
+def get_credentials():
+    """Ordine: Gestione credenziali di Windows, variabili d'ambiente, terminale."""
+    try:
+        import keyring
+        user = keyring.get_password(KEYRING_SERVICE, "__user__")
+        pwd = keyring.get_password(KEYRING_SERVICE, user) if user else None
+        if user and pwd:
+            log.info("Credenziali lette da Gestione credenziali di Windows.")
+            return user, pwd
+    except Exception as e:  # noqa: BLE001 - keyring facoltativo
+        log.debug("keyring non disponibile: %s", e)
+    user = os.environ.get("S24_USER")
+    pwd = os.environ.get("S24_PASS")
+    if user and pwd:
+        return user, pwd
+    if not sys.stdin or not sys.stdin.isatty():
+        raise SystemExit("Credenziali mancanti: lancia una volta  py sole24.py --save-credentials")
+    return input("Username o email: "), getpass.getpass("Password: ")
+
+
+def save_credentials() -> None:
+    import keyring
+    user = input("Username o email: ").strip()
+    pwd = getpass.getpass("Password (non si vede mentre scrivi): ")
+    keyring.set_password(KEYRING_SERVICE, "__user__", user)
+    keyring.set_password(KEYRING_SERVICE, user, pwd)
+    print("Salvate in Gestione credenziali di Windows (voce 'sole24oresimon').")
+
+
+def notify(title: str, text: str) -> None:
+    """Notifica Windows a fine lavoro (best effort, non blocca)."""
+    if os.name != "nt":
+        return
+    import subprocess
+    t = title.replace("'", "''")
+    m = text.replace("'", "''")
+    ps = (
+        "Add-Type -AssemblyName System.Windows.Forms;"
+        "$n=New-Object System.Windows.Forms.NotifyIcon;"
+        "$n.Icon=[System.Drawing.SystemIcons]::Information;$n.Visible=$true;"
+        f"$n.ShowBalloonTip(15000,'{t}','{m}','Info');Start-Sleep 16;$n.Dispose()"
+    )
+    try:
+        subprocess.Popen(["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
+                         creationflags=0x08000000)
+    except OSError:
+        pass
 
 
 def setup_logging(verbose: bool) -> None:
@@ -229,53 +287,150 @@ def pick_issue(page, date: str | None, edition: str) -> str:
     return want
 
 
+def zip_name(issue: str, edition: str) -> str:
+    """Nome usato dal sito per lo zip: S24_SOLE_20261128.zip"""
+    return f"S24_{edition}_{issue}.zip"
+
+
+def first_visible(page, locators, timeout=15000):
+    """Ritorna il primo locator visibile fra quelli dati (prova a turno)."""
+    deadline = time.time() + timeout / 1000
+    while time.time() < deadline:
+        for loc in locators:
+            try:
+                if loc.first.is_visible():
+                    return loc.first
+            except PWError:
+                pass
+        page.wait_for_timeout(500)
+    return None
+
+
+def dump_probe(ctx, seen: list) -> None:
+    """Salva rete + HTML delle schede aperte per completare i selettori."""
+    Path("probe.json").write_text(json.dumps(seen, indent=1))
+    for i, p in enumerate(ctx.pages):
+        if p.is_closed():
+            continue
+        try:
+            Path(f"probe_page{i}.html").write_text(p.content(), encoding="utf-8")
+        except PWError:
+            pass
+    log.info("Salvati probe.json e probe_page*.html (niente password).")
+
+
+def open_reader(ctx, page, issue: str, edition: str):
+    """Clicca "Sfoglia" sull'edizione e ritorna la scheda del lettore."""
+    target = page.locator(f"span[data-issue='{issue}'][data-edizione='{edition}']").first
+    before = set(ctx.pages)
+    target.click()
+    page.wait_for_timeout(3000)
+    new = [p for p in ctx.pages if p not in before and not p.is_closed()]
+    reader = new[-1] if new else page
+    reader.wait_for_load_state("domcontentloaded")
+    log.info("Lettore aperto: %s", reader.url.split("?")[0])
+    return reader
+
+
+def select_all_and_save(reader, dest: Path) -> Path:
+    """Schermata 'Seleziona le pagine che desideri scaricare': seleziona TUTTE
+    le pagine, clicca 'Salva pagine selezionate', salva lo zip, chiude il popup."""
+    # 1) Apre la schermata di selezione pagine (icona/voce "Scarica").
+    if not reader.get_by_text(re.compile(r"seleziona le pagine", re.I)).first.is_visible():
+        btn = first_visible(reader, [
+            reader.get_by_role("button", name=re.compile(r"scarica|download", re.I)),
+            reader.get_by_role("link", name=re.compile(r"scarica|download", re.I)),
+            reader.locator("[title*='carica' i], [title*='download' i], "
+                           "[aria-label*='carica' i], [aria-label*='download' i]"),
+            reader.get_by_text(re.compile(r"^\s*(scarica|download)", re.I)),
+        ])
+        if btn is None:
+            raise RuntimeError("pulsante 'Scarica' del lettore non trovato")
+        btn.click()
+    reader.get_by_text(re.compile(r"seleziona le pagine", re.I)).first.wait_for(timeout=30000)
+    log.info("Schermata 'Seleziona le pagine' aperta.")
+
+    # 2) Seleziona tutte le pagine.
+    sel_all = first_visible(reader, [
+        reader.get_by_role("checkbox", name=re.compile(r"tutt", re.I)),
+        reader.get_by_role("button", name=re.compile(r"seleziona tutt", re.I)),
+        reader.get_by_text(re.compile(r"seleziona tutt|tutte le pagine", re.I)),
+    ], timeout=8000)
+    if sel_all is not None:
+        sel_all.click()
+        log.info("Selezionate tutte le pagine.")
+    else:
+        # Nessun "seleziona tutte": clicca ogni pagina non ancora selezionata.
+        n = reader.evaluate(
+            """() => {
+                const cbs = [...document.querySelectorAll('input[type=checkbox]')]
+                    .filter(c => !c.checked && c.offsetParent !== null);
+                cbs.forEach(c => c.click());
+                return cbs.length;
+            }"""
+        )
+        if not n:
+            raise RuntimeError("non trovo come selezionare tutte le pagine")
+        log.info("Selezionate %d pagine una a una.", n)
+
+    # 3) "Salva pagine selezionate" -> zip.
+    save = first_visible(reader, [
+        reader.get_by_role("button", name=re.compile(r"salva pagine selezionate", re.I)),
+        reader.get_by_text(re.compile(r"salva pagine selezionate", re.I)),
+    ])
+    if save is None:
+        raise RuntimeError("pulsante 'Salva pagine selezionate' non trovato")
+    log.info("Clic su 'Salva pagine selezionate', attendo lo zip (anche 1-2 minuti)...")
+    with reader.expect_download(timeout=300000) as dl:
+        save.click()
+    dl.value.save_as(dest)
+    log.info("Scaricato: %s (%d MB)", dest, dest.stat().st_size // 1_000_000)
+
+    # 4) Popup "Download completato con successo!" -> Ok.
+    ok = first_visible(reader, [
+        reader.get_by_role("button", name=re.compile(r"^\s*ok\s*$", re.I)),
+        reader.get_by_text(re.compile(r"^\s*ok\s*$", re.I)),
+    ], timeout=15000)
+    if ok is not None:
+        ok.click()
+        log.info("Popup di conferma chiuso.")
+    return dest
+
+
 def download(ctx, page, args, user, pwd, out: Path, seen: list, pdfs: list) -> Path:
     login(page, user, pwd)
     issue = pick_issue(page, args.date, args.edition)
-    name = out / f"sole24ore_{issue}_{args.edition}.pdf"
+    dest = out / zip_name(issue, args.edition)
     log.info("Edizione scelta: %s %s", issue, args.edition)
+    if dest.exists() and not args.force:
+        log.info("Gia' presente: %s (uso --force per riscaricarlo).", dest)
+        return dest
 
-    # Apre il lettore cliccando "Sfoglia" sull'edizione scelta.
-    target = page.locator(f"span[data-issue='{issue}'][data-edizione='{args.edition}']").first
-    try:
-        with page.expect_download(timeout=8000) as dl:
-            target.click()
-        dl.value.save_as(name)
-        log.info("Scaricato: %s", name)
-        return name
-    except PWTimeout:
-        log.debug("Nessun download diretto: guardo le risposte di rete.")
-
-    page.wait_for_timeout(8000)
+    reader = open_reader(ctx, page, issue, args.edition)
+    reader.wait_for_timeout(5000)
     if any_page_blocked(ctx):
         raise SessionBlocked("il lettore ha rifiutato la sessione")
-
-    for r in pdfs:
-        try:
-            body = r.body()
-        except PWError:
-            continue
-        if body[:4] == b"%PDF":
-            name.write_bytes(body)
-            log.info("Scaricato: %s (%d KB)", name, len(body) // 1024)
-            return name
-
-    Path("probe.json").write_text(json.dumps(seen, indent=1))
-    raise SystemExit(
-        "PDF non trovato automaticamente. Ho salvato probe.json con le "
-        "richieste di rete del lettore: mandamelo (senza cookie/password) "
-        "e completo il passaggio mancante."
-    )
+    try:
+        return select_all_and_save(reader, dest)
+    except (RuntimeError, PWTimeout) as e:
+        dump_probe(ctx, seen)
+        raise SystemExit(
+            f"Download non riuscito: {e}. Ho salvato probe.json e "
+            "probe_page*.html: mandameli e sistemo il passaggio mancante."
+        )
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--date", help="AAAA-MM-GG (default: ultima disponibile)")
     ap.add_argument("--edition", default="SOLE", help="SOLE, ULTIMAPAGINA, DOMENICA, ...")
-    ap.add_argument("--out", default="downloads", help="cartella di destinazione")
+    ap.add_argument("--out", default=str(HERE / "downloads"), help="cartella di destinazione")
     ap.add_argument("--show", action="store_true", help="mostra il browser")
     ap.add_argument("--probe", action="store_true", help="salva probe.json con le richieste di rete")
     ap.add_argument("--logout", action="store_true", help="chiude la sessione sul sito ed esce")
+    ap.add_argument("--save-credentials", action="store_true",
+                    help="salva username/password in Gestione credenziali di Windows ed esce")
+    ap.add_argument("--force", action="store_true", help="riscarica anche se lo zip c'e' gia'")
     ap.add_argument("--retries", type=int, default=3,
                     help="tentativi se la sessione risulta gia' in uso (default 3)")
     ap.add_argument("--wait", type=int, default=90,
@@ -285,9 +440,28 @@ def main() -> None:
     if args.date:
         dt.date.fromisoformat(args.date)  # valida il formato
     setup_logging(args.verbose)
+    if args.save_credentials:
+        save_credentials()
+        return
+    try:
+        run(args)
+        if not args.logout:
+            notify("Sole 24 Ore", "Fatto: zip in " + str(Path(args.out).resolve()))
+    except SystemExit as e:
+        if e.code not in (None, 0):
+            notify("Sole 24 Ore - errore", str(e.code)[:200])
+        raise
 
+
+def run(args) -> None:
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    # Evita anche il login se lo zip di oggi c'e' gia' (avvio + 07:00 nello stesso giorno).
+    day = (args.date or dt.date.today().isoformat()).replace("-", "")
+    already = out / zip_name(day, args.edition)
+    if not args.logout and not args.force and already.exists():
+        log.info("Gia' presente: %s. Niente da fare.", already)
+        return
     seen, pdfs = [], []
 
     with sync_playwright() as p:
@@ -309,8 +483,7 @@ def main() -> None:
                 logout(ctx, page)
                 return
 
-            user = os.environ.get("S24_USER") or input("Username o email: ")
-            pwd = os.environ.get("S24_PASS") or getpass.getpass("Password: ")
+            user, pwd = get_credentials()
 
             for attempt in range(1, args.retries + 1):
                 try:

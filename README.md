@@ -14,6 +14,14 @@ py sole24.py --date 2026-11-26
 Credenziali: `S24_USER` / `S24_PASS` oppure le chiede a terminale. Non vengono
 salvate; resta solo il cookie di sessione in `.profile/`.
 
+## Cosa scarica
+
+Lo script apre il numero, va su "Seleziona le pagine che desideri scaricare",
+seleziona **tutte** le pagine, clicca "Salva pagine selezionate" e salva lo
+zip del sito in `downloads/S24_SOLE_AAAAMMGG.zip` (un PDF per pagina). Poi
+chiude il popup "Download completato con successo!" e fa logout.
+Se lo zip c'è già non lo riscarica (`--force` per forzare).
+
 ## "Sessione di sfoglio non consentita"
 
 Il sito permette **una sola sessione di sfoglio** per abbonato. Se ne resta
@@ -37,5 +45,7 @@ sincronizzare la cartella `downloads/`.
 
 ## Stato
 
-Login e scelta edizione sono verificati sulla pagina pubblica. Il passaggio
-"lettore -> PDF" richiede un account: se non trova il PDF, scrive `probe.json`.
+Login e scelta edizione sono verificati sulla pagina pubblica. I pulsanti del
+lettore (Scarica, seleziona tutte, Salva pagine selezionate, Ok) sono cercati
+per testo. Se uno non viene trovato, lo script salva `probe.json` e
+`probe_page*.html` (nessuna password) per sistemare il selettore.
